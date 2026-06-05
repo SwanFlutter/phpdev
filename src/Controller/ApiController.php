@@ -1,0 +1,748 @@
+<?php declare(strict_types=1);
+
+/*
+ * This file is part of Packagist.
+ *
+ * (c) Jordi Boggiano <j.boggiano@seld.be>
+ *     Nils Adermann <naderman@naderman.de>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace App\Controller;
+
+use App\Entity\Package;
+use App\Entity\SecurityAdvisory;
+use App\Entity\User;
+use App\Entity\Vendor;
+use App\Model\DownloadManager;
+use App\Model\ProviderManager;
+use App\Model\VersionIdCache;
+use App\Service\FallbackGitHubAuthProvider;
+use App\Service\GitHubUserMigrationWorker;
+use App\Service\Scheduler;
+use App\Util\UserAgentParser;
+use Composer\Pcre\Preg;
+use Graze\DogStatsD\Client as StatsDClient;
+use Psr\Log\LoggerInterface;
+use Symfony\Bridge\Doctrine\Attribute\MapEntity;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
+use Symfony\Component\HttpFoundation\JsonResponse;
+use Symfony\Component\HttpFoundation\Request;
+use Symfony\Component\HttpFoundation\Response;
+use Symfony\Component\HttpKernel\EventListener\AbstractSessionListener;
+use Symfony\Component\HttpKernel\Exception\BadRequestHttpException;
+use Symfony\Component\HttpKernel\Exception\NotFoundHttpException;
+use Symfony\Component\Routing\Attribute\Route;
+use Symfony\Component\Routing\RouterInterface;
+use Symfony\Component\Validator\Validator\ValidatorInterface;
+use Symfony\Contracts\HttpClient\HttpClientInterface;
+
+enum ApiType
+{
+    case Safe;
+    case Unsafe;
+}
+
+/**
+ * @author Jordi Boggiano <j.boggiano@seld.be>
+ */
+class ApiController extends Controller
+{
+    private const COMPOSER_VERSIONS_URL = 'https://getcomposer.org/versions';
+
+    private const REGEXES = [
+        'gitlab' => '{^(?:ssh://git@|https?://|git://|git@)?(?P<host>[a-z0-9.-]+)(?::[0-9]+/|[:/])(?P<path>[\w.-]+(?:/[\w.-]+?)+)(?:\.git|/)?$}i',
+        'any' => '{^(?:ssh://git@|https?://|git://|git@)?(?P<host>[a-z0-9.-]+)(?::[0-9]+/|[:/])(?P<path>[\w.-]+(?:/[\w.-]+?)*)(?:\.git|/)?$}i',
+        'bitbucket_push' => '{^(?:https?://|git://|git@)?(?:api\.)?(?P<host>bitbucket\.org)[/:](?P<path>[\w.-]+/[\w.-]+?)(?:\.git)?/?$}i',
+        'bitbucket_hook' => '{^(?:https?://|git://|git@)?(?P<host>bitbucket\.org)[/:](?P<path>[\w.-]+/[\w.-]+?)(?:\.git)?/?$}i',
+    ];
+
+    public function __construct(
+        private Scheduler $scheduler,
+        private LoggerInterface $logger,
+        private HttpClientInterface $httpClient,
+        private readonly FallbackGitHubAuthProvider $fallbackGitHubAuthProvider,
+    ) {
+    }
+
+    #[Route(path: '/packages.json', name: 'packages', defaults: ['_format' => 'json'], methods: ['GET'])]
+    public function packagesAction(string $webDir): Response
+    {
+        // fallback if any of the dumped files exist
+        $rootJson = $webDir.'/packages_root.json';
+        if (file_exists($rootJson)) {
+            return new BinaryFileResponse($rootJson);
+        }
+        $rootJson = $webDir.'/packages.json';
+        if (file_exists($rootJson)) {
+            return new BinaryFileResponse($rootJson);
+        }
+
+        $this->logger->alert('packages.json is missing and the fallback controller is being hit, you need to use bin/console packagist:dump-v2');
+
+        return new Response('Horrible misconfiguration or the dumper script messed up, you need to use bin/console packagist:dump-v2', 404);
+    }
+
+    /**
+     * Proxies https://getcomposer.org/versions so that systems which can only reach
+     * packagist.org are still able to read Composer's version metadata.
+     *
+     * The response is cached at the CDN edge via s-maxage as this data changes rarely.
+     */
+    #[Route(path: '/api/composer-versions', name: 'composer_versions', defaults: ['_format' => 'json'], methods: ['GET'])]
+    public function composerVersionsAction(): Response
+    {
+        try {
+            $upstream = $this->httpClient->request('GET', self::COMPOSER_VERSIONS_URL);
+            if ($upstream->getStatusCode() !== 200) {
+                throw new \RuntimeException('Unexpected status code '.$upstream->getStatusCode());
+            }
+            $contents = $upstream->getContent();
+        } catch (\Throwable $e) {
+            $this->logger->error('Failed to proxy '.self::COMPOSER_VERSIONS_URL, ['exception' => $e]);
+
+            return new JsonResponse(['status' => 'error', 'message' => 'Failed to fetch upstream version data, please try again later.'], 502);
+        }
+
+        $response = new Response($contents, 200, ['Content-Type' => 'application/json']);
+        $response->setSharedMaxAge(900);
+        $response->headers->set(AbstractSessionListener::NO_AUTO_CACHE_CONTROL_HEADER, 'true');
+
+        return $response;
+    }
+
+    #[Route(path: '/api/create-package', name: 'generic_create', defaults: ['_format' => 'json'], methods: ['POST'])]
+    public function createPackageAction(Request $request, ProviderManager $providerManager, GitHubUserMigrationWorker $githubUserMigrationWorker, RouterInterface $router, ValidatorInterface $validator): JsonResponse
+    {
+        $payload = json_decode((string) $request->request->get('payload'), true);
+        if (!$payload && $request->headers->get('Content-Type') === 'application/json') {
+            $payload = json_decode($request->getContent(), true);
+        }
+
+        if (!$payload || !\is_array($payload)) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Missing payload parameter'], 406);
+        }
+        if (isset($payload['repository']['url']) && \is_string($payload['repository']['url'])) { // supported for BC
+            $url = $payload['repository']['url'];
+        } elseif (isset($payload['repository']) && \is_string($payload['repository'])) {
+            $url = $payload['repository'];
+        } else {
+            return new JsonResponse(['status' => 'error', 'message' => '{repository: string} expected in payload'], 406);
+        }
+
+        $user = $this->findUser($request);
+        if (null === $user) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Missing or invalid username/apiToken in request'], 406);
+        }
+
+        $package = new Package();
+        $package->addMaintainer($user);
+        $package->setRepository($url);
+        $errors = $validator->validate($package, groups: ['Default', 'Create']);
+        if (\count($errors) > 0) {
+            $errorArray = [];
+            foreach ($errors as $error) {
+                $errorArray[$error->getPropertyPath()] = $error->getMessage();
+            }
+
+            return new JsonResponse(['status' => 'error', 'message' => $errorArray], 406);
+        }
+        try {
+            $em = $this->getEM();
+            $em->getRepository(Vendor::class)->createIfNotExists($package->getVendor());
+            $em->persist($package);
+            $em->flush();
+
+            $providerManager->insertPackage($package);
+            if ($user->getGithubToken()) {
+                $githubUserMigrationWorker->setupWebHook($user->getGithubToken(), $package);
+            }
+        } catch (\Exception $e) {
+            $this->logger->critical('Unable to create package', ['exception' => $e]);
+
+            return new JsonResponse(['status' => 'error', 'message' => 'Error saving package'], 500);
+        }
+
+        return new JsonResponse(['status' => 'success'], 202);
+    }
+
+    #[Route(path: '/api/update-package', name: 'generic_postreceive', defaults: ['_format' => 'json'], methods: ['POST'])]
+    #[Route(path: '/api/github', name: 'github_postreceive', defaults: ['_format' => 'json'], methods: ['POST'])]
+    #[Route(path: '/api/bitbucket', name: 'bitbucket_postreceive', defaults: ['_format' => 'json'], methods: ['POST'])]
+    public function updatePackageAction(Request $request, string $githubWebhookSecret, StatsDClient $statsd): JsonResponse
+    {
+        // parse the payload
+        $payload = json_decode((string) $request->request->get('payload'), true);
+        if (!$payload && $request->headers->get('Content-Type') === 'application/json') {
+            $payload = json_decode($request->getContent(), true);
+        }
+
+        if (!$payload || !\is_array($payload)) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Missing payload parameter'], 406);
+        }
+
+        if (isset($payload['project']['git_http_url'])) { // gitlab event payload
+            $urlRegex = self::REGEXES['gitlab'];
+            $url = $payload['project']['git_http_url'];
+            $remoteId = null;
+        } elseif (isset($payload['repository']) && \is_string($payload['repository'])) { // anything hook
+            $urlRegex = self::REGEXES['any'];
+            $url = $payload['repository'];
+            $remoteId = null;
+        } elseif (isset($payload['repository']['url']) && \is_string($payload['repository']['url'])) { // github hook
+            $urlRegex = self::REGEXES['any'];
+            $url = $payload['repository']['url'];
+            $remoteId = isset($payload['repository']['id']) && (\is_string($payload['repository']['id']) || \is_int($payload['repository']['id'])) ? $payload['repository']['id'] : null;
+        } elseif (isset($payload['repository']['links']['html']['href'])) { // bitbucket push event payload
+            $urlRegex = self::REGEXES['bitbucket_push'];
+            $url = $payload['repository']['links']['html']['href'];
+            $remoteId = null;
+        } elseif (isset($payload['canon_url']) && isset($payload['repository']['absolute_url'])) { // bitbucket post hook (deprecated)
+            $urlRegex = self::REGEXES['bitbucket_hook'];
+            $url = $payload['canon_url'].$payload['repository']['absolute_url'];
+            $remoteId = null;
+        } else {
+            return new JsonResponse(['status' => 'error', 'message' => 'Missing or invalid payload'], 406);
+        }
+
+        $statsd->increment('update_pkg_api');
+
+        $url = str_replace('https://api.github.com/repos', 'https://github.com', $url);
+
+        return $this->receiveUpdateRequest($request, $url, $urlRegex, $remoteId, $githubWebhookSecret, $statsd);
+    }
+
+    #[Route(path: '/api/packages/{package}', name: 'api_edit_package', requirements: ['package' => Package::PACKAGE_NAME_REGEX], defaults: ['_format' => 'json'], methods: ['PUT'])]
+    public function editPackageAction(Request $request, #[MapEntity(mapping: ['package' => 'name'])] Package $package, ValidatorInterface $validator, StatsDClient $statsd): JsonResponse
+    {
+        $user = $this->findUser($request);
+        if (!$user) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Missing or invalid username/apiToken in request'], 406);
+        }
+        if (!$package->getMaintainers()->contains($user)) {
+            return new JsonResponse(['status' => 'error', 'message' => 'You are not allowed to edit this package'], 403);
+        }
+
+        $statsd->increment('edit_package_api');
+
+        $payload = json_decode((string) $request->request->get('payload'), true);
+        if (!$payload && $request->headers->get('Content-Type') === 'application/json') {
+            $payload = json_decode($request->getContent(), true);
+        }
+
+        if (!isset($payload['repository']) || !\is_string($payload['repository'])) {
+            return new JsonResponse(['status' => 'error', 'message' => '{repository: string} expected in request body'], 406);
+        }
+
+        $package->setRepository($payload['repository']);
+
+        $errors = $validator->validate($package, null, ['Update']);
+        if (\count($errors) > 0) {
+            $errorArray = [];
+            foreach ($errors as $error) {
+                $errorArray[$error->getPropertyPath()] = $error->getMessage();
+            }
+
+            return new JsonResponse(['status' => 'error', 'message' => $errorArray], 406);
+        }
+
+        $package->setCrawledAt(null);
+
+        $em = $this->getEM();
+        $em->persist($package);
+        $em->flush();
+
+        return new JsonResponse(['status' => 'success'], 200);
+    }
+
+    #[Route(path: '/jobs/{id}', name: 'get_job', requirements: ['id' => '[a-f0-9]+'], defaults: ['_format' => 'json'], methods: ['GET'])]
+    public function getJobAction(string $id, StatsDClient $statsd): JsonResponse
+    {
+        $statsd->increment('get_job_api');
+
+        return new JsonResponse($this->scheduler->getJobStatus($id), 200);
+    }
+
+    /**
+     * Expects a json like:
+     *
+     * {
+     *     "downloads": [
+     *         {"name": "foo/bar", "version": "1.0.0.0"},
+     *         // ...
+     *     ]
+     * }
+     *
+     * The version must be the normalized one.
+     */
+    #[Route(path: '/downloads/', name: 'track_download_batch', defaults: ['_format' => 'json'], methods: ['POST'])]
+    public function trackDownloadsAction(Request $request, StatsDClient $statsd, string $trustedIpHeader, DownloadManager $downloadManager, VersionIdCache $versionIdCache): JsonResponse
+    {
+        $contents = json_decode($request->getContent(), true);
+        $invalidInputs = static function ($item) {
+            return !isset($item['name'], $item['version']);
+        };
+
+        if (!\is_array($contents) || !isset($contents['downloads']) || !\is_array($contents['downloads']) || array_filter($contents['downloads'], $invalidInputs)) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Invalid request format, must be a json object containing a downloads key filled with an array of name/version objects'], 200);
+        }
+
+        $ip = $request->headers->get('X-'.$trustedIpHeader);
+        if (!$ip) {
+            $ip = $request->getClientIp();
+        }
+
+        $payload = $versionIdCache->augmentDownloadPayloadWithIds($contents['downloads']);
+
+        $distsDownloaded = [
+            'tracked' => 0, // installs composer-tracked
+            'downloaded' => 0, // files downloaded
+            'cached' => 0, // files served from cache
+            'bytes' => 0, // total bytes downloaded
+            'untracked' => 0, // installs not-tracked
+        ];
+        $jobs = $failed = [];
+        foreach ($payload as $package) {
+            // support legacy composer v1 normalized default branches
+            if ($package['version'] === '9999999-dev' && !isset($package['id'], $package['vid'])) {
+                $result = $this->getDefaultPackageAndVersionId($package['name']);
+                if ($result) {
+                    $package['id'] = $result['id'];
+                    $package['vid'] = $result['vid'];
+                }
+            }
+
+            if (!isset($package['id'], $package['vid'])) {
+                $failed[] = $package;
+                continue;
+            }
+
+            $jobs[$package['id']] = ['id' => $package['id'], 'vid' => $package['vid'], 'minor' => $this->extractMinorVersion($package['version'])];
+            if (isset($package['downloaded'])) {
+                $distsDownloaded['tracked']++;
+                if (\is_int($package['downloaded'])) {
+                    $distsDownloaded['downloaded']++;
+                    $distsDownloaded['bytes'] += $package['downloaded'];
+                    $statsd->histogram('dist_dls.bytes_per_pkg', $package['downloaded']);
+                } elseif (false === $package['downloaded']) {
+                    $distsDownloaded['cached']++;
+                } elseif ('?' === $package['downloaded']) {
+                    $distsDownloaded['downloaded']++;
+                }
+            } else {
+                $distsDownloaded['untracked']++;
+            }
+        }
+        $jobs = array_values($jobs);
+
+        foreach (array_filter($distsDownloaded) as $stat => $incrBy) {
+            $statsd->increment('dist_dls.'.$stat, (int) $incrBy);
+        }
+
+        if ($jobs) {
+            if (!$request->headers->get('User-Agent')) {
+                $this->logger->warning('Missing UA for '.$request->getContent().' (from '.$request->getClientIp().')');
+                $statsd->increment('installs.missing-ua');
+
+                return new JsonResponse(['status' => 'success'], 201);
+            }
+
+            $uaParser = new UserAgentParser($request->headers->get('User-Agent'));
+            if ($uaParser->getComposerVersion() && $uaParser->getPhpMinorVersion() && $uaParser->getComposerMajorVersion()) {
+                $downloadManager->addDownloads($jobs, $ip ?? '', $uaParser->getPhpMinorVersion(), $uaParser->getPhpMinorPlatformVersion() ?: $uaParser->getPhpMinorVersion());
+
+                $statsd->increment('installs', 1, 1, [
+                    'composer_major' => $uaParser->getComposerMajorVersion(),
+                    'php_minor' => $uaParser->getPhpMinorVersion(),
+                    'platform_php_minor' => $uaParser->getPhpMinorPlatformVersion() ?: 'unknown',
+                    'ci' => $uaParser->getCI() ? 'true' : 'false',
+                ]);
+                $statsd->increment('installs.composer', 1, 1, [
+                    'composer' => $uaParser->getComposerVersion(),
+                ]);
+                $statsd->increment('installs.http', 1, 1, [
+                    'http' => $uaParser->getHttpVersion() ?: 'unknown',
+                ]);
+                $statsd->increment('installs.php_patch', 1, 1, [
+                    'php_patch' => $uaParser->getPhpVersion() ?: 'unknown',
+                ]);
+                $statsd->increment('installs.os', 1, 1, [
+                    'os' => $uaParser->getOs() ?: 'unknown',
+                    'php_minor' => $uaParser->getPhpMinorVersion(),
+                    'ci' => $uaParser->getCI() ? 'true' : 'false',
+                ]);
+            } elseif (
+                // log only if user-agent header is well-formed (it sometimes contains the header name itself in the value)
+                !str_starts_with($request->headers->get('User-Agent'), 'User-Agent:')
+                // and only if composer version or php minor are missing, if only composer major is invalid it's irrelevant
+                || !$uaParser->getComposerVersion() || !$uaParser->getPhpMinorVersion()
+            ) {
+                $this->logger->warning('Could not parse UA: '.$request->headers->get('User-Agent').' with '.$request->getContent().' from '.$request->getClientIp());
+                $statsd->increment('installs.invalid-ua');
+            }
+        }
+
+        if ($failed) {
+            return new JsonResponse(['status' => 'partial', 'message' => 'Packages '.json_encode($failed).' not found'], 200);
+        }
+
+        return new JsonResponse(['status' => 'success'], 201);
+    }
+
+    private function extractMinorVersion(string $version): string
+    {
+        return Preg::replace('{^(\d+\.\d+).*}', '$1', $version);
+    }
+
+    #[Route(path: '/api/security-advisories/', name: 'api_security_advisories', defaults: ['_format' => 'json'], methods: ['GET', 'POST'])]
+    public function securityAdvisoryAction(Request $request, ProviderManager $providerManager, StatsDClient $statsd): JsonResponse
+    {
+        if ($resp = $this->blockAbusers($request)) {
+            return $resp;
+        }
+
+        if ($request->headers->get('User-Agent') === 'GuzzleHttp/7' && \in_array($request->getClientIp(), [
+            '168.243.26.34', '52.20.173.197', '78.46.106.56', '178.79.183.158', '77.135.173.242', '139.255.192.18', '188.40.28.3', '18.157.117.165', '15.188.186.192', '54.72.75.192',
+            '81.196.171.134', '52.51.253.125', '138.199.6.240', '103.217.209.214', '3.75.82.169', '65.109.33.73', '185.118.121.6', '34.233.255.120', '2a01:4f8:c013:37fb::1', '23.21.44.77',
+            '4.182.131.232', '185.11.255.148', '3.65.203.52', '178.22.124.147', '131.175.200.52', '80.193.72.14', '2a02:4780:d:7d90::1', '34.200.24.102', '52.72.37.76', '116.203.120.12',
+            '80.65.238.52', '146.177.71.160', '18.153.179.13', '3.123.161.63', '54.147.71.92', '44.197.170.214', '51.15.252.215', '2a03:b0c0:2:d0::d4c:4001',
+        ], true)
+        ) {
+            return new JsonResponse('Please use a proper user agent with contact information to use our API', Response::HTTP_TOO_MANY_REQUESTS, ['Retry-After' => 31536000]);
+        }
+
+        $packagesInput = $request->request->all()['packages'] ?? $request->query->all()['packages'] ?? null;
+        $packageNames = array_filter((array) $packagesInput, static fn ($name) => \is_string($name) && $name !== '');
+
+        if ((!$request->query->has('updatedSince') && $packagesInput === null) || (!$packageNames && $packagesInput !== null)) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Missing array of package names as the "packages" parameter'], 400);
+        }
+
+        $updatedSince = $request->query->getInt('updatedSince', 0);
+        if ($updatedSince > time() + 60) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Invalid updatedSince parameter: timestamp is in the future.'], 400);
+        }
+        if ($updatedSince < 0) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Invalid updatedSince parameter: timestamp should not be negative.'], 400);
+        }
+        if ($updatedSince > 0 && \count($packageNames) > 0) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Pass only one of "updatedSince" OR "packages" parameters, they cannot be provided together.'], 400);
+        }
+
+        $statsd->increment('advisory_api');
+
+        // resolve Package-URL to package names https://github.com/package-url/purl-spec/blob/main/PURL-SPECIFICATION.rst
+        $packageNames = array_map(
+            fn ($name) => Preg::replace('{^pkg:/?/?composer/([^/]+/[^/@?]+).*}', '$1', $name),
+            $packageNames
+        );
+
+        $advisories = $this->getEM()->getRepository(SecurityAdvisory::class)->searchSecurityAdvisories($packageNames, $updatedSince);
+        $response = ['advisories' => $advisories];
+
+        // Ensure known packages are returned even if no advisory is present to ensure they do not get retried by composer in lower prio repos
+        // Do a max of 1000 packages to prevent abuse
+        $packagesToCheck = \array_slice($packageNames, 0, 1000);
+        $packageExists = $providerManager->packagesExist($packagesToCheck);
+
+        foreach ($packagesToCheck as $name) {
+            if (!isset($response['advisories'][$name]) && ($packageExists[strtolower($name)] ?? false)) {
+                $response['advisories'][$name] = [];
+            }
+        }
+
+        foreach ($response['advisories'] as $packageName => $packageAdvisories) {
+            $response['advisories'][$packageName] = array_values($packageAdvisories);
+        }
+
+        return new JsonResponse($response, 200);
+    }
+
+    /**
+     * @return array{id: int, vid: int}|false
+     */
+    protected function getDefaultPackageAndVersionId(string $name): array|false
+    {
+        /** @var array{id: string, vid: string}|false $result */
+        $result = $this->getEM()->getConnection()->fetchAssociative(
+            'SELECT p.id, v.id vid
+            FROM package p
+            LEFT JOIN package_version v ON p.id = v.package_id
+            WHERE p.name = ?
+            AND v.defaultBranch = true
+            LIMIT 1',
+            [$name]
+        );
+
+        if (false === $result) {
+            return false;
+        }
+
+        return ['id' => (int) $result['id'], 'vid' => (int) $result['vid']];
+    }
+
+    /**
+     * Perform the package update
+     *
+     * @param string                  $url      the repository's URL (deducted from the request)
+     * @param value-of<self::REGEXES> $urlRegex the regex used to split the user packages into domain and path
+     */
+    protected function receiveUpdateRequest(Request $request, string $url, string $urlRegex, string|int|null $remoteId, string $githubWebhookSecret, StatsDClient $statsd): JsonResponse
+    {
+        // try to parse the URL first to avoid the DB lookup on malformed requests
+        if (!Preg::isMatchStrictGroups($urlRegex, $url, $match)) {
+            return new JsonResponse(['status' => 'error', 'message' => 'Could not parse payload repository URL'], 406);
+        }
+
+        if ($remoteId) {
+            $remoteId = $match['host'].'/'.$remoteId;
+        }
+
+        $packages = null;
+        $user = null;
+        $autoUpdated = Package::AUTO_MANUAL_HOOK;
+        $receiveType = 'manual';
+        $source = 'unknown';
+
+        // manual hook set up with user API token as secret
+        if ($match['host'] === 'github.com' && $request->getContent() && $request->query->has('username') && $request->headers->has('X-Hub-Signature-256')) {
+            $username = $request->query->getString('username');
+            $sig = $request->headers->get('X-Hub-Signature-256');
+            $user = $this->getEM()->getRepository(User::class)->findOneBy(['usernameCanonical' => $username]);
+            if ($sig && $user && $user->isEnabled()) {
+                [$algo, $sig] = explode('=', $sig);
+                $expected = hash_hmac($algo, $request->getContent(), $user->getApiToken());
+                $source = 'manual_github_hook';
+                if (hash_equals($expected, $sig) || hash_equals(hash_hmac($algo, $request->getContent(), $user->getSafeApiToken()), $sig)) {
+                    $packages = $this->findGitHubPackagesByRepository($match['path'], (string) $remoteId, $source, $user);
+                    $autoUpdated = Package::AUTO_GITHUB_HOOK;
+                    $receiveType = 'github_user_secret';
+                    $statsd->increment('update_pkg_api.success', tags: ['mode' => 'github_user_secret']);
+                } else {
+                    $statsd->increment('update_pkg_api.failed', tags: ['reason' => 'invalid_user_sig']);
+
+                    return new JsonResponse(['status' => 'error', 'message' => 'Secret should be the Packagist API Token for the Packagist user "'.$username.'". Signature verification failed.'], 403);
+                }
+            } else {
+                $user = null;
+            }
+        }
+
+        if (!$user) {
+            // find the user
+            $user = $this->findUser($request, ApiType::Safe);
+            if ($user) {
+                $source = 'manual_hook ('.$user->getUsername().' @ '.$request->getPathInfo().')';
+            }
+        }
+
+        if (!$user && $match['host'] === 'github.com' && $request->getContent()) {
+            $sig = $request->headers->get('X-Hub-Signature-256');
+            if ($sig) {
+                [$algo, $sig] = explode('=', $sig);
+                $expected = hash_hmac($algo, $request->getContent(), $githubWebhookSecret);
+                $source = 'github_official_hook';
+
+                if (hash_equals($expected, $sig)) {
+                    $packages = $this->findGitHubPackagesByRepository($match['path'], (string) $remoteId, $source);
+                    $autoUpdated = Package::AUTO_GITHUB_HOOK;
+                    $receiveType = 'github_auto';
+                    $statsd->increment('update_pkg_api.success', tags: ['mode' => 'github_auto']);
+                } else {
+                    $statsd->increment('update_pkg_api.failed', tags: ['reason' => 'invalid_gh_sig']);
+
+                    return new JsonResponse(['status' => 'error', 'message' => 'Invalid github signature. Delete this webhook and recreate it using the manual account sync trigger from https://packagist.org/about#how-to-update-packages'], 403);
+                }
+            }
+        }
+
+        if (!$packages) {
+            if (!$user) {
+                $statsd->increment('update_pkg_api.failed', tags: ['reason' => 'no_user_found']);
+
+                return new JsonResponse(['status' => 'error', 'message' => 'Missing or invalid username/apiToken in request'], 403);
+            }
+
+            // try to find the user package
+            $packages = $this->findPackagesByUrl($user, $url, $urlRegex, $remoteId);
+            if ($packages) {
+                $statsd->increment('update_pkg_api.success', tags: ['mode' => 'manual_hook']);
+            }
+        }
+
+        if (!$packages) {
+            $statsd->increment('update_pkg_api.failed', tags: ['reason' => 'no_package_found']);
+
+            return new JsonResponse(['status' => 'error', 'message' => 'Could not find a package that matches this request (does user maintain the package?)'], 404);
+        }
+
+        $jobs = [];
+
+        /** @var Package $package */
+        foreach ($packages as $package) {
+            $package->setAutoUpdated($autoUpdated);
+
+            $job = $this->scheduler->scheduleUpdate($package, $source);
+            $jobs[] = $job->getId();
+        }
+
+        $this->getEM()->flush();
+
+        return new JsonResponse(['status' => 'success', 'jobs' => $jobs, 'type' => $receiveType], 202);
+    }
+
+    /**
+     * Find a user by his username and API token
+     */
+    protected function findUser(Request $request, ApiType $apiType = ApiType::Unsafe): ?User
+    {
+        $username = $request->request->has('username')
+            ? $request->request->getString('username')
+            : $request->query->getString('username');
+
+        $apiToken = $request->request->has('apiToken')
+            ? $request->request->getString('apiToken')
+            : $request->query->getString('apiToken');
+
+        // Check for Bearer token authentication in format "username:apiToken"
+        // Bearer token takes precedence over query parameters
+        if ($request->headers->has('Authorization')) {
+            $authHeader = $request->headers->get('Authorization', '');
+            if (str_starts_with($authHeader, 'Bearer ')) {
+                $bearerToken = substr($authHeader, 7); // Remove 'Bearer ' prefix
+                if (str_contains($bearerToken, ':')) {
+                    [$bearerUsername, $bearerApiToken] = explode(':', $bearerToken, 2);
+                    $username = $bearerUsername;
+                    $apiToken = $bearerApiToken;
+                }
+            }
+        }
+
+        if (!$apiToken || !$username) {
+            return null;
+        }
+
+        $user = $this->getEM()->getRepository(User::class)
+            ->createQueryBuilder('u')
+            ->where('u.usernameCanonical = :username')
+            ->andWhere($apiType === ApiType::Safe ? '(u.apiToken = :apiToken OR u.safeApiToken = :apiToken)' : 'u.apiToken = :apiToken')
+            ->setParameter('username', $username)
+            ->setParameter('apiToken', $apiToken)
+            ->setMaxResults(1)
+            ->getQuery()
+            ->getOneOrNullResult();
+
+        if ($user && !$user->isEnabled()) {
+            return null;
+        }
+
+        return $user;
+    }
+
+    /**
+     * Find a user package given by its full URL
+     *
+     * @param value-of<self::REGEXES> $urlRegex
+     *
+     * @return list<Package>
+     */
+    protected function findPackagesByUrl(User $user, string $url, string $urlRegex, string|int|null $remoteId): array
+    {
+        if (!Preg::isMatch($urlRegex, $url, $matched)) {
+            return [];
+        }
+
+        if ($matched['host'] === 'packagist.org') {
+            $name = Preg::replace('{^packages/}', '', (string) $matched['path']);
+            $package = $this->getEM()->getRepository(Package::class)->findOneBy(['name' => $name]);
+            if ($package !== null && $package->getMaintainers()->contains($user)) {
+                return [$package];
+            }
+        }
+
+        $packages = [];
+        foreach ($user->getPackages() as $package) {
+            if (
+                $url === 'https://packagist.org/packages/'.$package->getName()
+                || (
+                    Preg::isMatch($urlRegex, $package->getRepository(), $candidate)
+                    && strtolower($candidate['host']) === strtolower($matched['host'])
+                    && strtolower($candidate['path']) === strtolower($matched['path'])
+                )
+            ) {
+                $packages[] = $package;
+                if (null !== $remoteId && '' !== $remoteId && !$package->getRemoteId()) {
+                    $package->setRemoteId((string) $remoteId);
+                }
+            }
+        }
+
+        return $packages;
+    }
+
+    /**
+     * @param User|null $user If provided it means the request came with a user's API token and not the packagist-configured secret, so we cannot be sure it is a request coming directly from github
+     *
+     * @return Package[] the packages found
+     */
+    protected function findGitHubPackagesByRepository(string $path, string $remoteId, string $source, ?User $user = null): array
+    {
+        $url = 'https://github.com/'.$path;
+
+        $packageRepo = $this->getEM()->getRepository(Package::class);
+        $packages = $packageRepo->findBy(['repository' => $url]);
+        $updateUrl = false;
+
+        // maybe url changed, look up by remoteId
+        if (!$packages && $remoteId !== '') {
+            $packages = $packageRepo->findBy(['remoteId' => $remoteId]);
+            $updateUrl = true;
+
+            // the remote id was provided by a user, and not by github directly, so we cannot fully trust it and should verify with github that the URL matches that id
+            if (\count($packages) > 0 && $user !== null) {
+                $fallbackToken = $this->fallbackGitHubAuthProvider->getAuthToken();
+                if (null !== $fallbackToken) {
+                    $options = ['auth_bearer' => $fallbackToken];
+                } else {
+                    $options = [];
+                }
+                $response = $this->httpClient->request('GET', 'https://api.github.com/repos/'.$path, $options);
+                if ($response->getStatusCode() === 404) {
+                    throw new NotFoundHttpException('Repo does not exist on github, where did this come from?!');
+                }
+                $data = json_decode((string) $response->getContent(), true);
+                if ('github.com/'.$data['id'] !== $remoteId) {
+                    throw new BadRequestHttpException('remoteId '.$remoteId.' does not match the repo URL '.$path);
+                }
+            }
+        }
+
+        if ($user) {
+            // need to check ownership if a user is provided as we can not trust that the request came from github in this case
+            $packages = array_filter($packages, static function ($p) use ($user, $packageRepo) {
+                return $packageRepo->isPackageMaintainedBy($p, $user->getId());
+            });
+        }
+
+        foreach ($packages as $package) {
+            if ($remoteId && !$package->getRemoteId()) {
+                $package->setRemoteId($remoteId);
+            }
+        }
+
+        if ($updateUrl) {
+            foreach ($packages as $package) {
+                $previousUrl = $package->getRepository();
+                $package->setRepository($url);
+                if ($url !== $previousUrl) {
+                    // ensure we do a full update of all versions to update the repo URL
+                    $this->scheduler->scheduleUpdate($package, $source, updateSourceDistUrl: true, forceDump: true);
+                }
+            }
+        }
+
+        return $packages;
+    }
+}

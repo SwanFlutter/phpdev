@@ -1,0 +1,32 @@
+{% extends 'knp_menu.html.twig' %}
+
+{% block list %}
+    {% if item.hasChildren and options.depth is not same as(0) and item.displayChildren %}
+        {{ block('children') }}
+    {% endif %}
+{% endblock %}
+
+{% block children %}
+    {# save current variables #}
+    {% set currentOptions = options %}
+    {% set currentItem = item %}
+    {# update leading args for children #}
+    {% set options = options|merge({'depth': options.depth - 1}) %}
+    {% set item = currentItem %}
+    {# render children #}
+    {% for child in item.children %}
+        {{ block('item') }}
+    {% endfor %}
+    {# restore current variables #}
+    {% set item = currentItem %}
+    {% set options = currentOptions %}
+{% endblock %}
+
+{% block item %}
+    {% if item.displayed %}
+        {# render the item #}
+        <a href="{{ item.uri }}" class="block px-4 py-2 text-body-sm text-on-surface-variant hover:bg-surface-container hover:text-primary transition-colors">
+            {{ item.label }}
+        </a>
+    {% endif %}
+{% endblock %}

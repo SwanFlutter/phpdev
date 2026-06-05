@@ -1,0 +1,399 @@
+<!DOCTYPE html>
+<html>
+    <head>
+        <meta charset="UTF-8" />
+
+        <title>{% block title %}Packagist.org{% endblock %}</title>
+        <meta name="description" content="{% block description %}The PHP Package Repository{% endblock %}" />
+        <meta name="author" content="Jordi Boggiano" />
+        {% block head_canonical %}<meta name="canonical" href="{{ app.request.uri|replace({'://root.': '://'}) }}" />{% endblock %}
+
+        <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+
+        <link rel="shortcut icon" href="{{ asset('favicon.ico') }}" />
+
+        <script nonce="{{ csp_nonce('script') }}" src="https://cdn.tailwindcss.com?plugins=forms,container-queries"></script>
+        <link href="https://fonts.googleapis.com/css2?family=Hanken+Grotesk:wght@600;700&amp;family=Inter:wght@400;500;600&amp;family=JetBrains+Mono:wght@500&amp;display=swap" rel="stylesheet"/>
+        <link href="https://fonts.googleapis.com/css2?family=Material+Symbols+Outlined:wght,FILL@100..700,0..1&amp;display=swap" rel="stylesheet"/>
+        <script nonce="{{ csp_nonce('script') }}" id="tailwind-config">
+            tailwind.config = {
+                darkMode: "class",
+                theme: {
+                    extend: {
+                        "colors": {
+                            "on-primary": "#ffffff",
+                            "outline": "#767680",
+                            "on-error": "#ffffff",
+                            "error-container": "#ffdad6",
+                            "secondary-fixed-dim": "#ffb778",
+                            "surface-tint": "#4d5b93",
+                            "primary-fixed-dim": "#b7c4ff",
+                            "primary-container": "#4f5d95",
+                            "error": "#ba1a1a",
+                            "tertiary-container": "#c4a953",
+                            "syntax-background": "#111827",
+                            "on-secondary-fixed": "#2e1500",
+                            "on-primary-fixed-variant": "#35437a",
+                            "surface-container-lowest": "#ffffff",
+                            "tertiary-fixed": "#ffe084",
+                            "surface-container-high": "#e9e7ed",
+                            "on-tertiary": "#ffffff",
+                            "secondary": "#8e4e00",
+                            "secondary-fixed": "#ffdcc1",
+                            "composer-orange-soft": "#FFF7ED",
+                            "surface-container": "#efedf2",
+                            "inverse-primary": "#b7c4ff",
+                            "on-tertiary-fixed-variant": "#564500",
+                            "error-red": "#B94629",
+                            "inverse-surface": "#303034",
+                            "primary": "#37457b",
+                            "on-primary-fixed": "#04164c",
+                            "surface-container-highest": "#e4e1e7",
+                            "on-error-container": "#93000a",
+                            "surface": "#fbf8fe",
+                            "php-blue-dark": "#3B4673",
+                            "on-background": "#1b1b1f",
+                            "on-tertiary-fixed": "#231b00",
+                            "on-secondary": "#ffffff",
+                            "text-main": "#1F2937",
+                            "on-surface-variant": "#45464f",
+                            "tertiary": "#725c09",
+                            "on-tertiary-container": "#4e3e00",
+                            "surface-card": "#FFFFFF",
+                            "on-primary-container": "#d3d9ff",
+                            "outline-variant": "#c6c5d1",
+                            "primary-fixed": "#dce1ff",
+                            "text-muted": "#6B7280",
+                            "surface-background": "#F9FAFB",
+                            "on-secondary-fixed-variant": "#6c3a00",
+                            "surface-bright": "#fbf8fe",
+                            "inverse-on-surface": "#f2f0f5",
+                            "tertiary-fixed-dim": "#e1c46b",
+                            "surface-container-low": "#f5f3f8",
+                            "on-surface": "#1b1b1f",
+                            "secondary-container": "#ff9727",
+                            "on-secondary-container": "#673700",
+                            "background": "#fbf8fe",
+                            "surface-variant": "#e4e1e7",
+                            "surface-dim": "#dbd9de"
+                        },
+                        "borderRadius": {
+                            "DEFAULT": "0.25rem",
+                            "lg": "0.5rem",
+                            "xl": "0.75rem",
+                            "full": "9999px"
+                        },
+                        "spacing": {
+                            "card-padding": "1.5rem",
+                            "gutter": "1.5rem",
+                            "container-max-width": "1280px",
+                            "hero-gap": "2rem",
+                            "section-padding": "4rem"
+                        },
+                        "fontFamily": {
+                            "body-lg": ["Inter"],
+                            "code-inline": ["JetBrains Mono"],
+                            "headline-xl": ["Hanken Grotesk"],
+                            "headline-lg": ["Hanken Grotesk"],
+                            "body-md": ["Inter"],
+                            "headline-lg-mobile": ["Hanken Grotesk"],
+                            "label-caps": ["Inter"],
+                            "body-sm": ["Inter"]
+                        },
+                        "fontSize": {
+                            "body-lg": ["18px", {"lineHeight": "28px", "fontWeight": "400"}],
+                            "code-inline": ["14px", {"lineHeight": "20px", "fontWeight": "500"}],
+                            "headline-xl": ["48px", {"lineHeight": "56px", "letterSpacing": "-0.02em", "fontWeight": "700"}],
+                            "headline-lg": ["32px", {"lineHeight": "40px", "fontWeight": "600"}],
+                            "body-md": ["16px", {"lineHeight": "24px", "fontWeight": "400"}],
+                            "headline-lg-mobile": ["28px", {"lineHeight": "36px", "fontWeight": "600"}],
+                            "label-caps": ["12px", {"lineHeight": "16px", "letterSpacing": "0.05em", "fontWeight": "600"}],
+                            "body-sm": ["14px", {"lineHeight": "20px", "fontWeight": "400"}]
+                        }
+                    },
+                },
+            }
+        </script>
+        <style>
+            .material-symbols-outlined {
+                font-variation-settings: 'FILL' 0, 'wght' 400, 'GRAD' 0, 'opsz' 24;
+            }
+            .code-block {
+                background-color: #111827;
+                color: #e5e7eb;
+                font-family: 'JetBrains Mono', monospace;
+                padding: 1rem;
+                border-radius: 0.5rem;
+                position: relative;
+            }
+            .code-block::after {
+                content: 'Copy';
+                position: absolute;
+                top: 0.5rem;
+                right: 0.5rem;
+                background: #374151;
+                color: #fff;
+                font-size: 10px;
+                padding: 2px 8px;
+                border-radius: 4px;
+                opacity: 0;
+                transition: opacity 0.2s;
+                cursor: pointer;
+            }
+            .code-block:hover::after {
+                opacity: 1;
+            }
+        </style>
+
+        {# <link rel="stylesheet" href="{{ asset('build/app.css') }}" /> #}
+        {% block stylesheets %}{% endblock %}
+
+        {% block head_feeds %}
+        <link rel="alternate" type="application/rss+xml" title="Newly Submitted Packages - Packagist.org" href="{{ url('feed_packages', {_format: 'rss'}) }}" />
+        <link rel="alternate" type="application/rss+xml" title="New Releases - Packagist.org" href="{{ url('feed_releases', {_format: 'rss'}) }}" />
+        {% endblock %}
+
+        <link rel="search" type="application/opensearchdescription+xml" href="{{ asset('search.osd') }}" title="Packagist.org" />
+
+        <script nonce="{{ csp_nonce('script') }}">
+            var onloadRecaptchaCallback = function() {
+                document.querySelectorAll('.recaptcha-protected').forEach((el) => {
+                    el.closest('form').querySelectorAll('button, input[type="submit"]').forEach((submit) => {
+                        grecaptcha.render(submit, {
+                            'sitekey' : '{{ recaptcha_site_key }}',
+                            'callback' : function (token) {
+                                submit.form.submit();
+                            }
+                        });
+                    })
+                });
+            };
+        </script>
+        {% if requiresRecaptcha|default(false) %}
+            <script nonce="{{ csp_nonce('script') }}" src="https://www.google.com/recaptcha/api.js?render=explicit&amp;onload=onloadRecaptchaCallback" async defer></script>
+        {% endif %}
+
+        {% block head_additions %}{% endblock %}
+    </head>
+    <body class="bg-surface-background text-on-background font-body-md">
+    <header class="bg-surface sticky top-0 z-50 shadow-sm border-b border-outline-variant/30">
+        {% if 'now'|date('Ymd') < '20251001' %}
+            <section class="banner bg-red-600 text-white text-center py-2 hidden">
+                Composer v1 support is <a href="https://blog.packagist.com/packagist-org-shutdown-of-composer-1-x-support-postponed-to-september-1st-2025/" class="underline font-bold">coming to an end</a>
+                <span class="material-symbols-outlined banner-close ml-4 cursor-pointer" data-banner-id="composer1eol">close</span>
+            </section>
+        {% endif %}
+        <nav class="flex justify-between items-center w-full px-gutter max-w-container-max-width mx-auto h-16">
+            <div class="flex items-center gap-3">
+                <a href="{{ path('home') }}" class="flex items-center gap-3">
+                    <img alt="Packagist Logo" class="h-10 w-10" src="{{ asset('img/logo-small.png') }}"/>
+                    <span class="font-headline-lg text-headline-lg font-bold text-primary">Packagist</span>
+                </a>
+            </div>
+            <div class="hidden md:flex items-center space-x-8">
+                <a class="{% if app.current_route == 'browse' %}text-primary font-bold border-b-2 border-primary pb-1{% else %}text-on-surface-variant hover:text-primary transition-colors{% endif %} font-body-md text-body-md" href="{{ path('browse') }}">{{ 'menu.browse'|trans }}</a>
+                <a class="{% if app.current_route == 'submit' %}text-primary font-bold border-b-2 border-primary pb-1{% else %}text-on-surface-variant hover:text-primary transition-colors{% endif %} font-body-md text-body-md" href="{{ path('submit') }}">{{ 'menu.submit'|trans }}</a>
+                <div class="h-6 w-[1px] bg-outline-variant"></div>
+                {%- if app.user %}
+                    <div class="relative group">
+                        <a class="text-on-surface-variant hover:text-primary transition-colors font-body-md text-body-md flex items-center gap-1" href="{{ path('my_profile') }}">
+                            {{ app.user.username }}
+                            <span class="material-symbols-outlined text-[18px]">expand_more</span>
+                        </a>
+                        <div class="absolute right-0 top-full mt-2 w-48 bg-surface-card rounded-lg shadow-xl border border-outline-variant/30 hidden group-hover:block z-50">
+                            <div class="py-2">
+                                {{ knp_menu_render('user_menu', {'allow_safe_labels': true, 'template': 'knp_menu_tailwind.html.twig'}) }}
+                                <div class="border-t border-outline-variant/30 my-2"></div>
+                                <a href="{{ logout_path() }}" class="block px-4 py-2 text-body-sm text-error-red hover:bg-surface-container transition-colors">Log out</a>
+                            </div>
+                        </div>
+                    </div>
+                {%- else %}
+                    <a class="text-on-surface-variant hover:text-primary transition-colors font-body-md text-body-md" href="{{ path('register') }}">{{ 'menu.create_account'|trans }}</a>
+                    <a class="px-4 py-2 bg-primary text-on-primary rounded-lg font-bold transition-all active:scale-95 duration-100 font-body-md text-body-md" href="{{ path('login') }}">{{ 'menu.sign_in'|trans }}</a>
+                {%- endif %}
+            </div>
+            <button class="md:hidden text-primary">
+                <span class="material-symbols-outlined">menu</span>
+            </button>
+        </nav>
+    </header>
+
+        {% if app.current_route != 'home' %}
+            {{ include("web/search_section.html.twig", {showSearchDesc: showSearchDesc|default('show')}) }}
+        {% endif %}
+
+        {% block flashMessages %}
+            {%- if app.request.hasPreviousSession and app.session.flashbag.peekAll()|length > 0 %}
+            <section class="bg-surface-card border-b border-outline-variant/30">
+                <div class="max-w-container-max-width mx-auto px-gutter py-4">
+                {%- for type, flashMessages in app.flashes() %}
+                    {%- for flashMessage in flashMessages %}
+                        <div class="p-4 rounded-lg mb-2 {% if type == 'error' %}bg-error-container text-on-error-container border border-error/20{% else %}bg-primary-container/10 text-primary border border-primary/20{% endif %}">
+                            <p>{{ flashMessage|trans }}</p>
+                        </div>
+                    {%- endfor %}
+                {%- endfor %}
+                </div>
+            </section>
+            {%- endif %}
+        {% endblock %}
+
+        {% block content_header %}{% endblock %}
+
+        <main>
+            {% block search_results %}
+                <div id="search-container" class="hidden max-w-container-max-width mx-auto px-gutter py-8">
+                    <div class="grid grid-cols-1 md:grid-cols-12 gap-gutter">
+                        <div class="search-list md:col-span-9 space-y-6"></div>
+
+                        <div class="search-facets md:col-span-3 space-y-8">
+                            <div class="search-facets-active-filters-wrapper bg-surface-card p-4 rounded-xl shadow-sm border border-outline-variant/30" style="display:none">
+                                <div class="search-facets-active-filters-header flex justify-between items-center mb-4">
+                                    <span class="font-bold">Active filters</span>
+                                    <div class="search-facets-clear-all text-secondary text-sm cursor-pointer hover:underline"></div>
+                                </div>
+                                <div class="search-facets-active-filters space-y-2"></div>
+                            </div>
+                            <div class="search-facets-type"></div>
+                            <div class="search-facets-tags"></div>
+                        </div>
+                    </div>
+
+                    <div class="grid grid-cols-1 md:grid-cols-12 gap-gutter mt-8">
+                        <div class="md:col-span-9">
+                            <div id="powered-by" class="flex items-center gap-2 text-sm text-text-muted mb-4">
+                                Search by <a href="https://www.algolia.com/"><img class="h-4" src="{{ asset('img/algolia-logo-light.svg') }}"></a>
+                            </div>
+                            <div id="pagination-container">
+                                <div class="pagination"></div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            {% endblock %}
+
+            {% block content %}{% endblock %}
+        </main>
+
+        <footer class="bg-surface-container-lowest border-t border-outline-variant">
+            <div class="max-w-container-max-width mx-auto px-gutter py-section-padding">
+                <div class="grid grid-cols-1 md:grid-cols-4 gap-gutter mb-12">
+                    <div class="md:col-span-1">
+                        <div class="flex items-center gap-2 mb-6">
+                            <img alt="Packagist" class="h-8 w-8" src="{{ asset('img/logo-small.png') }}"/>
+                            <span class="font-label-caps text-label-caps font-black text-on-surface">PACKAGIST</span>
+                        </div>
+                        <p class="text-body-sm text-text-muted mb-6">
+                            {{ 'search.claim_html'|trans|striptags }}
+                        </p>
+                        <div class="flex gap-4">
+                            <a class="text-outline hover:text-primary transition-all" href="http://github.com/composer/packagist" title="{{ 'menu.github'|trans }}"><span class="material-symbols-outlined">brand_family</span></a>
+                            <a class="text-outline hover:text-primary transition-all" href="https://x.com/packagist" title="{{ 'menu.twitter'|trans }}"><span class="material-symbols-outlined">rss_feed</span></a>
+                        </div>
+                    </div>
+                    <div>
+                        <h4 class="font-bold text-on-surface mb-6">General</h4>
+                        <ul class="space-y-3 font-body-sm text-body-sm text-text-muted">
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="{{ path('about') }}">{{ 'menu.about_packagist'|trans }}</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="{{ path('stats') }}">{{ 'menu.stats'|trans }}</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="{{ path('browse') }}">{{ 'menu.browse_packages'|trans }}</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="{{ path('feeds') }}">{{ 'menu.rss_feeds'|trans }}</a></li>
+                        </ul>
+                    </div>
+                    <div>
+                        <h4 class="font-bold text-on-surface mb-6">Technical</h4>
+                        <ul class="space-y-3 font-body-sm text-body-sm text-text-muted">
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="{{ path('api_doc') }}">{{ 'menu.api_doc'|trans }}</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="{{ path('mirrors') }}">{{ 'menu.mirrors'|trans }}</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="https://status.packagist.org/">Status</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="https://p.datadoghq.com/sb/x98w56x71erzshui-4a54c45f82bacc991e83302548934b6a">Dashboard</a></li>
+                        </ul>
+                    </div>
+                    <div>
+                        <h4 class="font-bold text-on-surface mb-6">Sponsors</h4>
+                        <ul class="space-y-3 font-body-sm text-body-sm text-text-muted">
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="https://packagist.com/">Private Packagist</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="https://bunny.net/">Bunny.net</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all" href="https://www.aikido.dev/">Aikido</a></li>
+                            <li><a class="hover:text-secondary hover:underline transition-all font-semibold" href="{{ path('sponsor') }}">Sponsor Packagist</a></li>
+                        </ul>
+                    </div>
+                </div>
+
+                <div class="border-t border-outline-variant/30 pt-8 flex flex-col md:flex-row justify-between items-center gap-4">
+                    <p class="text-body-sm text-text-muted">© {{ "now"|date("Y") }} Packagist. Built with passion for the PHP community.</p>
+                    <div class="flex gap-6 text-body-sm text-text-muted">
+                        <a class="hover:text-primary" href="#">Privacy Policy</a>
+                        <a class="hover:text-primary" href="#">Terms of Service</a>
+                    </div>
+                </div>
+
+                <div class="mt-8 grid grid-cols-1 md:grid-cols-3 gap-6 items-center opacity-70 grayscale hover:grayscale-0 hover:opacity-100 transition-all">
+                    <div class="flex items-center gap-2">
+                        <a href="https://packagist.com/"><img class="h-6" alt="Private Packagist" src="{{ asset('img/private-packagist.svg?v2') }}" /></a>
+                        <span class="text-xs text-text-muted">provides maintenance and hosting</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <a href="https://bunny.net/"><img class="h-6" alt="Bunny.net" src="{{ asset('img/bunny-net.svg') }}" /></a>
+                        <span class="text-xs text-text-muted">provides bandwidth and CDN</span>
+                    </div>
+                    <div class="flex items-center gap-2">
+                        <a href="https://www.aikido.dev/"><img class="h-6" alt="Aikido" src="{{ asset('img/aikido.svg') }}" /></a>
+                        <span class="text-xs text-text-muted">provides malware detection</span>
+                    </div>
+                </div>
+            </div>
+        </footer>
+
+        <script nonce="{{ csp_nonce('script') }}">
+            {% if 'Chrome/112.0.0.0' in app.request.headers.get('User-Agent') %}
+            var algoliaConfig = {};
+            {% else %}
+            var algoliaConfig = {{ algolia|json_encode|raw }};
+            {% endif %}
+        </script>
+        {% block script_init %}{% endblock %}
+
+        <script nonce="{{ csp_nonce('script') }}" src="{{ asset('build/app.js') }}"></script>
+
+        {% block scripts %}{% endblock %}
+    <script nonce="{{ csp_nonce('script') }}">
+        // Simple code copy interaction
+        document.querySelectorAll('.code-block').forEach(block => {
+            block.addEventListener('click', () => {
+                const text = block.querySelector('code').innerText;
+                navigator.clipboard.writeText(text).then(() => {
+                    const originalAfter = block.style.getPropertyValue('--after-content');
+                    block.style.setProperty('--after-content', "'Copied!'");
+                    setTimeout(() => {
+                        block.style.setProperty('--after-content', originalAfter || "'Copy'");
+                    }, 2000);
+                });
+            });
+        });
+
+        // Mobile menu toggle
+        const mobileMenuButton = document.querySelector('header button');
+        const desktopMenu = document.querySelector('header .hidden.md\\:flex');
+        if (mobileMenuButton && desktopMenu) {
+            mobileMenuButton.addEventListener('click', () => {
+                // For a real app we'd have a proper mobile menu,
+                // but for now let's just toggle visibility of the desktop one
+                desktopMenu.classList.toggle('hidden');
+                desktopMenu.classList.toggle('flex');
+                desktopMenu.classList.toggle('flex-col');
+                desktopMenu.classList.toggle('absolute');
+                desktopMenu.classList.toggle('top-16');
+                desktopMenu.classList.toggle('left-0');
+                desktopMenu.classList.toggle('w-full');
+                desktopMenu.classList.toggle('bg-surface');
+                desktopMenu.classList.toggle('p-gutter');
+                desktopMenu.classList.toggle('shadow-lg');
+                desktopMenu.classList.toggle('space-y-4');
+                desktopMenu.classList.toggle('space-x-0');
+            });
+        }
+    </script>
+    </body>
+</html>

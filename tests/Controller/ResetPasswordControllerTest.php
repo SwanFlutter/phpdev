@@ -1,0 +1,162 @@
+<?php declare(strict_types=1);
+
+/*
+ * This file is part of Packagist.
+ *
+ * (c) Jordi Boggiano <j.boggiano@seld.be>
+ *     Nils Adermann <naderman@naderman.de>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace App\Tests\Controller;
+
+use App\Audit\AuditRecordType;
+use App\Entity\AuditRecord;
+use App\Entity\User;
+use App\Tests\IntegrationTestCase;
+use App\Tests\Mock\TotpAuthenticatorStub;
+use Scheb\TwoFactorBundle\Security\Http\Authenticator\TwoFactorAuthenticator;
+use Symfony\Component\DomCrawler\Crawler;
+use Symfony\Component\Security\Core\Authentication\Token\Storage\TokenStorageInterface;
+
+class ResetPasswordControllerTest extends IntegrationTestCase
+{
+    public function testRequestPasswordReset(): void
+    {
+        $user = self::createUser();
+        $this->store($user);
+
+        $crawler = $this->client->request('GET', '/reset-password');
+        $this->assertResponseStatusCodeSame(200);
+
+        $form = $crawler->selectButton('Send password reset email')->form();
+        $form->setValues([
+            'reset_password_request_form[email]' => $user->getEmail(),
+        ]);
+
+        $this->client->submit($form);
+
+        $this->assertResponseRedirects('/reset-password/check-email');
+
+        $this->assertEmailCount(1);
+        $email = $this->getMailerMessage();
+        $this->assertNotNull($email);
+        $this->assertEmailHeaderSame($email, 'To', $user->getEmail());
+        $this->assertEmailHeaderSame($email, 'Subject', 'Your password reset request');
+
+        $em = self::getEM();
+        $em->clear();
+        $user = $em->getRepository(User::class)->find($user->getId());
+        $this->assertNotNull($user);
+        $this->assertNotNull($user->getConfirmationToken(), 'Confirmation token should be set');
+        $this->assertNotNull($user->getPasswordRequestedAt(), 'Password requested at should be set');
+
+        $auditRecord = $em->getRepository(AuditRecord::class)->findOneBy([
+            'type' => AuditRecordType::PasswordResetRequested,
+            'userId' => $user->getId(),
+        ]);
+        $this->assertInstanceOf(AuditRecord::class, $auditRecord);
+        $this->assertSame($user->getUsernameCanonical(), $auditRecord->attributes['user']['username'] ?? null);
+    }
+
+    public function testResetPassword(): void
+    {
+        $user = $this->setupUserWithPasswordResetRequest(false);
+        $oldPassword = $user->getPassword();
+
+        $crawler = $this->client->request('GET', '/reset-password/reset/'.$user->getConfirmationToken());
+        $this->assertResponseStatusCodeSame(200);
+
+        $this->submitPasswordResetFormAndAsserStatusCode($crawler, 'new-password', 302);
+        $this->assertUserHasNewPassword($user, $oldPassword);
+        $this->assertPasswordResetAuditRecordCreated($user);
+    }
+
+    public function testResetPasswordWithTwoFactor(): void
+    {
+        $user = $this->setupUserWithPasswordResetRequest(true);
+        $oldPassword = $user->getPassword();
+
+        $crawler = $this->client->request('GET', '/reset-password/reset/'.$user->getConfirmationToken());
+        $this->assertResponseStatusCodeSame(200);
+
+        $this->submitPasswordResetFormAndAsserStatusCode($crawler, 'new-password', 422);
+        $this->submitPasswordResetFormAndAsserStatusCode($crawler, 'new-password', 302, TotpAuthenticatorStub::MOCKED_VALID_CODE);
+        $this->assertUserHasNewPassword($user, $oldPassword);
+
+        $this->assertTrue(self::getContainer()->get(TokenStorageInterface::class)->getToken()?->getAttribute(TwoFactorAuthenticator::FLAG_2FA_COMPLETE));
+        $this->assertPasswordResetAuditRecordCreated($user);
+    }
+
+    public function testResetPasswordToProhibited(): void
+    {
+        $user = $this->setupUserWithPasswordResetRequest(false);
+        $oldPassword = $user->getPassword();
+
+        $crawler = $this->client->request('GET', '/reset-password/reset/'.$user->getConfirmationToken());
+        $this->assertResponseStatusCodeSame(200);
+
+        $this->submitPasswordResetFormAndAsserStatusCode($crawler, newPassword: $user->getEmail(), expectedStatusCode: 422);
+        $this->assertUserHasUnchangedPassword($user, $oldPassword);
+    }
+
+    private function setupUserWithPasswordResetRequest(bool $withTwoFactor): User
+    {
+        $user = self::createUser();
+        $user->initializeConfirmationToken();
+        $user->setPasswordRequestedAt(new \DateTimeImmutable());
+
+        if ($withTwoFactor) {
+            $user->setTotpSecret('secret');
+        }
+
+        $this->store($user);
+
+        return $user;
+    }
+
+    private function submitPasswordResetFormAndAsserStatusCode(Crawler $crawler, string $newPassword, int $expectedStatusCode, ?string $mfaCode = null): void
+    {
+        $form = $crawler->selectButton('Reset password')->form();
+        $form->setValues(array_filter([
+            'reset_password_form[plainPassword]' => $newPassword,
+            'reset_password_form[twoFactorCode]' => $mfaCode,
+        ]));
+
+        $this->client->submit($form);
+        $this->assertResponseStatusCodeSame($expectedStatusCode);
+    }
+
+    private function assertUserHasNewPassword(User $user, ?string $oldPassword): void
+    {
+        $em = self::getEM();
+        $em->clear();
+
+        $user = $em->getRepository(User::class)->find($user->getId());
+        $this->assertNotNull($user);
+        $this->assertNotSame($oldPassword, $user->getPassword());
+    }
+
+    private function assertUserHasUnchangedPassword(User $user, ?string $oldPassword): void
+    {
+        $em = self::getEM();
+        $em->clear();
+
+        $user = $em->getRepository(User::class)->find($user->getId());
+        $this->assertNotNull($user);
+        $this->assertSame($oldPassword, $user->getPassword());
+    }
+
+    private function assertPasswordResetAuditRecordCreated(User $user): void
+    {
+        $record = self::getEM()->getRepository(AuditRecord::class)->findOneBy([
+            'userId' => $user->getId(),
+            'type' => AuditRecordType::PasswordReset->value,
+        ]);
+
+        $this->assertNotNull($record, 'No audit record was created');
+        $this->assertSame($user->getUsernameCanonical(), $record->attributes['user']['username'] ?? null);
+    }
+}

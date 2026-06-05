@@ -1,0 +1,172 @@
+<?php declare(strict_types=1);
+
+/*
+ * This file is part of Packagist.
+ *
+ * (c) Jordi Boggiano <j.boggiano@seld.be>
+ *     Nils Adermann <naderman@naderman.de>
+ *
+ * For the full copyright and license information, please view the LICENSE
+ * file that was distributed with this source code.
+ */
+
+namespace App\Command;
+
+use App\Entity\Package;
+use App\Package\V2Dumper;
+use App\Service\Locker;
+use Doctrine\Persistence\ManagerRegistry;
+use Graze\DogStatsD\Client as StatsDClient;
+use Monolog\Logger;
+use Seld\Signal\SignalHandler;
+use Symfony\Component\Console\Command\Command;
+use Symfony\Component\Console\Input\InputInterface;
+use Symfony\Component\Console\Input\InputOption;
+use Symfony\Component\Console\Output\OutputInterface;
+
+/**
+ * @author Jordi Boggiano <j.boggiano@seld.be>
+ */
+class DumpPackagesV2Command extends Command
+{
+    use \App\Util\DoctrineTrait;
+
+    public function __construct(
+        private V2Dumper $dumper,
+        private Locker $locker,
+        private ManagerRegistry $doctrine,
+        private string $cacheDir,
+        private Logger $logger,
+        private StatsDClient $statsd,
+    ) {
+        parent::__construct();
+    }
+
+    protected function configure(): void
+    {
+        $this
+            ->setName('packagist:dump-v2')
+            ->setDefinition([
+                new InputOption('force', null, InputOption::VALUE_NONE, 'Force a dump of all packages'),
+                new InputOption('gc', null, InputOption::VALUE_NONE, 'Runs garbage collection of old files'),
+                new InputOption('worker-id', null, InputOption::VALUE_REQUIRED, 'Worker ID for parallel operation (0-based)', 0),
+                new InputOption('num-workers', null, InputOption::VALUE_REQUIRED, 'Total number of parallel workers', 1),
+            ])
+            ->setDescription('Dumps the packages into the p2 directory')
+        ;
+    }
+
+    protected function execute(InputInterface $input, OutputInterface $output): int
+    {
+        $force = (bool) $input->getOption('force');
+        $gc = (bool) $input->getOption('gc');
+        $verbose = (bool) $input->getOption('verbose');
+        $workerId = (int) $input->getOption('worker-id');
+        $numWorkers = (int) $input->getOption('num-workers');
+
+        if ($numWorkers < 1) {
+            $output->writeln('<error>--num-workers must be >= 1</error>');
+
+            return 1;
+        }
+        if ($workerId < 0 || $workerId >= $numWorkers) {
+            $output->writeln('<error>--worker-id must be >= 0 and < --num-workers</error>');
+
+            return 1;
+        }
+
+        $deployLock = $this->cacheDir.'/deploy.globallock';
+        if (file_exists($deployLock)) {
+            if ($verbose) {
+                $output->writeln('Aborting, '.$deployLock.' file present');
+            }
+
+            return 0;
+        }
+
+        // another dumper is still active
+        $lockName = ($this->getName() ?? __CLASS__).'-'.$workerId;
+        if ($gc) {
+            if ($workerId > 0) {
+                $output->writeln('<error>--gc can only be run from worker 0</error>');
+
+                return 1;
+            }
+            $lockName = ($this->getName() ?? __CLASS__).'-gc';
+        }
+        if (!$this->locker->lockCommand($lockName)) {
+            if ($verbose) {
+                $output->writeln('Aborting, another task is running already');
+            }
+
+            return 0;
+        }
+
+        if ($gc) {
+            try {
+                $this->dumper->gc();
+            } finally {
+                $this->locker->unlockCommand($lockName);
+            }
+
+            return 0;
+        }
+
+        $signal = $force ? null : SignalHandler::create(null, $this->logger);
+
+        $iterations = $force ? 1 : 120;
+        try {
+            if ($workerId === 0) {
+                $this->dumper->dumpRoot($verbose);
+            }
+
+            while ($iterations--) {
+                if ($force) {
+                    $sql = 'SELECT id FROM package WHERE frozen IS NULL';
+                    $params = [];
+                    if ($numWorkers > 1) {
+                        $sql .= ' AND id % :numWorkers = :workerId';
+                        $params['numWorkers'] = $numWorkers;
+                        $params['workerId'] = $workerId;
+                    }
+                    $sql .= ' ORDER BY id ASC';
+                    $ids = $this->getEM()->getConnection()->fetchFirstColumn($sql, $params);
+                } else {
+                    $ids = $this->getEM()->getRepository(Package::class)->getStalePackagesForDumpingV2($workerId, $numWorkers);
+                    if (\count($ids) > 2000) {
+                        $this->logger->emergency('Huge backlog in packages to be dumped is abnormal', ['count' => \count($ids), 'worker' => (string) $workerId]);
+                        $ids = \array_slice($ids, 0, 2000);
+                    }
+                }
+                $this->statsd->gauge('packagist.metadata_dump_queue', \count($ids), ['worker' => (string) $workerId]);
+
+                if ($ids || $force) {
+                    ini_set('memory_limit', -1);
+                    gc_enable();
+
+                    $ids = array_map('intval', $ids);
+
+                    $this->dumper->dump($ids, $force, $verbose, $workerId);
+
+                    $this->logger->reset();
+                }
+
+                if ($signal !== null && $signal->isTriggered()) {
+                    break;
+                }
+
+                if (!$force) {
+                    // exit the loop whenever we approach the full minute to ensure it gets restarted promptly
+                    if ($iterations < 20 && (int) date('s') > 55) {
+                        break;
+                    }
+                    sleep(2);
+                }
+            }
+        } finally {
+            $this->locker->unlockCommand($lockName);
+        }
+
+        return 0;
+    }
+}
